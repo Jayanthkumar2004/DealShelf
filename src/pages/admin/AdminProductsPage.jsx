@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Pencil, Trash2, Copy, Upload, X, Check } from 'lucide-react';
+import { Plus, Pencil, Trash2, Copy, Upload, X, Check, Sparkles, ChevronDown, ChevronUp } from 'lucide-react';
 import { supabase, uploadImageAsset } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useSettings } from '../../contexts/SettingsContext';
 import { useToast } from '../../contexts/ToastContext';
 import { logAdminActivity } from '../../lib/activityLog';
-import { slugify, isValidHttpsUrl, getProductPrimaryImage } from '../../lib/utils';
+import { slugify, isValidHttpsUrl, getProductPrimaryImage, computeDiscount } from '../../lib/utils';
+import { parseProductInput, dedupeImages } from '../../lib/productParser';
 import Modal from '../../components/common/Modal';
 import { TableSkeleton } from '../../components/common/Skeletons';
 
@@ -63,11 +64,20 @@ export default function AdminProductsPage() {
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  // Smart Product Assistant (free custom Mini AI Parser — no paid APIs)
+  const [assistantOpen, setAssistantOpen] = useState(true);
+  const [assistantPrompt, setAssistantPrompt] = useState('');
+  const [assistantUrl, setAssistantUrl] = useState('');
+  const [assistantRunning, setAssistantRunning] = useState(false);
+  const [assistantReport, setAssistantReport] = useState(null);
+  const [metaNotice, setMetaNotice] = useState('');
+  const [customBrandName, setCustomBrandName] = useState('');
+
   const loadFacets = useCallback(async () => {
     const [c, b, s] = await Promise.all([
-      supabase.from('categories').select('id, name').order('display_order'),
-      supabase.from('brands').select('id, name').order('name'),
-      supabase.from('affiliate_stores').select('id, name').order('display_order'),
+      supabase.from('categories').select('id, name, slug').order('display_order'),
+      supabase.from('brands').select('id, name, slug').order('name'),
+      supabase.from('affiliate_stores').select('id, name, slug, allowed_domains').order('display_order'),
     ]);
     setCategories(c.data || []);
     setBrands(b.data || []);
@@ -117,11 +127,21 @@ export default function AdminProductsPage() {
     setForm({ ...EMPTY_FORM, currency: settings.currency_code || 'INR' });
     setImages([]);
     setExtraLinks([]);
+    setAssistantPrompt('');
+    setAssistantUrl('');
+    setAssistantReport(null);
+    setMetaNotice('');
+    setCustomBrandName('');
+    setAssistantOpen(true);
     setModalOpen(true);
   };
 
   const openEdit = async (prod) => {
     setEditingId(prod.id);
+    setAssistantReport(null);
+    setMetaNotice('');
+    setCustomBrandName('');
+    setAssistantOpen(false);
     const specsText = prod.specifications
       ? Object.entries(prod.specifications)
           .map(([k, v]) => `${k}: ${v}`)
@@ -169,9 +189,9 @@ export default function AdminProductsPage() {
       const uploaded = [];
       for (const file of files) {
         const url = await uploadImageAsset('products', file, 'items');
-        uploaded.push({ image_url: url, is_primary: images.length === 0 && uploaded.length === 0 });
+        uploaded.push({ image_url: url, is_primary: false });
       }
-      setImages((prev) => [...prev, ...uploaded]);
+      setImages((prev) => dedupeImages([...prev, ...uploaded]));
       showToast(`Uploaded ${uploaded.length} image(s).`, 'success', 2000);
     } catch (err) {
       showToast(err.message || 'Image upload failed.', 'error');
@@ -187,12 +207,137 @@ export default function AdminProductsPage() {
       showToast('Enter a valid https:// image URL.', 'warning');
       return;
     }
-    setImages((prev) => [...prev, { image_url: clean, is_primary: prev.length === 0 }]);
+    setImages((prev) => {
+      const next = dedupeImages([...prev, { image_url: clean, is_primary: false }]);
+      if (next.length === prev.length) {
+        showToast('Duplicate image URL skipped.', 'warning', 2200);
+      }
+      return next;
+    });
     setImageUrlInput('');
   };
 
-  const handleSave = async (e) => {
-    e.preventDefault();
+  const setPrimaryImage = (idx) => {
+    setImages((prev) => prev.map((img, i) => ({ ...img, is_primary: i === idx })));
+  };
+
+  const removeImageAt = (idx) => {
+    setImages((prev) => dedupeImages(prev.filter((_, i) => i !== idx)));
+  };
+
+  const handleGenerateFromAssistant = async () => {
+    const cleanUrl = assistantUrl.trim();
+    if (!assistantPrompt.trim() && !cleanUrl && images.length === 0) {
+      showToast('Enter a product prompt, paste a product URL, or upload images first.', 'warning');
+      return;
+    }
+
+    setAssistantRunning(true);
+    setMetaNotice('');
+    let fetchedMeta = null;
+
+    const liveMetaEnabled = import.meta.env.VITE_ENABLE_META_FETCH === 'true';
+
+    if (cleanUrl && isValidHttpsUrl(cleanUrl)) {
+      if (liveMetaEnabled) {
+        try {
+          const { data, error } = await supabase.functions.invoke('fetch-product-meta', {
+            body: { url: cleanUrl },
+          });
+          if (!error && data?.ok && data?.meta) {
+            fetchedMeta = data.meta;
+            setMetaNotice('Live metadata fetched from product URL (OG / JSON-LD).');
+          } else if (error?.context?.status === 404 || /404|not found/i.test(error?.message || '')) {
+            setMetaNotice(
+              'URL metadata Edge Function is not deployed yet on Supabase (HTTP 404). Parsed URL structure & prompt only.'
+            );
+          } else {
+            setMetaNotice(
+              data?.error
+                ? `Retailer blocked/failed metadata fetch (${data.error}). Preserved prompt & URL-structure parsing.`
+                : 'Live metadata fetch unavailable. Parsed URL structure & prompt only.'
+            );
+          }
+        } catch {
+          setMetaNotice(
+            'URL metadata Edge Function could not be reached. Parsed URL structure & prompt only — manual details preserved.'
+          );
+        }
+      } else {
+        setMetaNotice(
+          'Parsed URL structure & prompt locally (live URL fetch disabled until fetch-product-meta is deployed and VITE_ENABLE_META_FETCH=true is set).'
+        );
+      }
+    }
+
+    const pendingImageUrls = imageUrlInput.trim() && isValidHttpsUrl(imageUrlInput.trim())
+      ? [imageUrlInput.trim()]
+      : [];
+
+    const result = parseProductInput({
+      prompt: assistantPrompt,
+      productUrl: cleanUrl,
+      fetchedMeta,
+      imageUrls: pendingImageUrls,
+      uploadedImages: images,
+      categories,
+      brands,
+      stores,
+      currencySymbol: settings.currency_symbol || '₹',
+    });
+
+    if (result.brandIsNew && result.values.custom_brand_name) {
+      setCustomBrandName(result.values.custom_brand_name);
+    }
+
+    setForm((prev) => ({
+      ...prev,
+      title: result.values.title || prev.title,
+      slug: result.values.slug || prev.slug,
+      category_id: result.values.category_id || prev.category_id,
+      brand_id: result.values.brand_id || prev.brand_id,
+      primary_store_id: result.values.primary_store_id || prev.primary_store_id,
+      affiliate_url: result.values.affiliate_url || prev.affiliate_url,
+      current_price: result.values.current_price !== '' ? result.values.current_price : prev.current_price,
+      original_price: result.values.original_price !== '' ? result.values.original_price : prev.original_price,
+      availability: result.statuses.availability.status === 'extracted' ? result.values.availability : (prev.availability || result.values.availability),
+      status: editingId ? prev.status : 'draft',
+      badge_text: result.values.badge_text || prev.badge_text,
+      tags_text: result.values.tags_text || prev.tags_text,
+      price_verified: result.values.price_verified || prev.price_verified,
+      is_featured: result.values.is_featured || prev.is_featured,
+      is_trending: result.values.is_trending || prev.is_trending,
+      is_best_deal: result.values.is_best_deal || prev.is_best_deal,
+      short_description: result.values.short_description || prev.short_description,
+      description: result.values.description || prev.description,
+      specs_text: result.values.specs_text || prev.specs_text,
+    }));
+
+    if (result.images.length > 0) {
+      setImages(dedupeImages(result.images));
+      if (pendingImageUrls.length > 0) setImageUrlInput('');
+    }
+    if (result.extraLinks.length > 0) {
+      setExtraLinks((prev) => {
+        const existingUrls = new Set(prev.map((l) => l.affiliate_url));
+        const fresh = result.extraLinks.filter((l) => !existingUrls.has(l.affiliate_url));
+        return [...prev, ...fresh];
+      });
+    }
+
+    setAssistantReport(result);
+    setAssistantRunning(false);
+    showToast(
+      result.missingMandatory.length === 0
+        ? 'Product details generated. Review and save.'
+        : `Details populated. Please fill: ${result.missingMandatory.join(', ').replace(/_/g, ' ')}.`,
+      result.missingMandatory.length === 0 ? 'success' : 'info',
+      3500
+    );
+  };
+
+  const handleSave = async (e, overrideStatus = null) => {
+    if (e?.preventDefault) e.preventDefault();
     if (!form.title.trim()) return showToast('Product title is required.', 'warning');
     if (!isValidHttpsUrl(form.affiliate_url)) return showToast('Enter a valid https:// affiliate URL.', 'warning');
     if (form.current_price === '' || Number(form.current_price) < 0) return showToast('Enter a valid current price.', 'warning');
@@ -211,13 +356,51 @@ export default function AdminProductsPage() {
           }
         });
 
+      // Resolve optional custom brand ("Other / Add New Brand") cleanly into public.brands
+      let resolvedBrandId = form.brand_id || null;
+      if (form.brand_id === '__new__') {
+        const cleanBrand = customBrandName.trim();
+        if (!cleanBrand) {
+          resolvedBrandId = null;
+        } else {
+          const brandSlug = slugify(cleanBrand);
+          const safeBrandName = cleanBrand.replace(/[,()%_]/g, '');
+          const { data: existingBrand } = await supabase
+            .from('brands')
+            .select('id, name, slug')
+            .or(`slug.eq.${brandSlug},name.ilike.${safeBrandName}`)
+            .maybeSingle();
+
+          if (existingBrand?.id) {
+            resolvedBrandId = existingBrand.id;
+          } else {
+            const { data: createdBrand, error: brandErr } = await supabase
+              .from('brands')
+              .insert({ name: cleanBrand, slug: brandSlug, is_active: true })
+              .select('id, name, slug')
+              .single();
+            if (brandErr) throw brandErr;
+            resolvedBrandId = createdBrand.id;
+            setBrands((prev) => [...prev, createdBrand].sort((a, b) => a.name.localeCompare(b.name)));
+            await logAdminActivity({
+              adminId: user?.id,
+              action: 'brand.created',
+              entityType: 'brand',
+              entityId: createdBrand.id,
+              entityLabel: createdBrand.name,
+            });
+          }
+        }
+      }
+
+      const finalStatus = overrideStatus || form.status;
       const payload = {
         title: form.title.trim(),
         slug: slugify(form.slug || form.title),
         short_description: form.short_description.trim() || null,
         description: form.description.trim() || null,
         category_id: form.category_id || null,
-        brand_id: form.brand_id || null,
+        brand_id: resolvedBrandId,
         primary_store_id: form.primary_store_id || null,
         affiliate_url: form.affiliate_url.trim(),
         current_price: Number(form.current_price),
@@ -232,8 +415,8 @@ export default function AdminProductsPage() {
           .map((t) => t.trim().toLowerCase())
           .filter(Boolean),
         specifications: specsObj,
-        status: form.status,
-        scheduled_at: form.status === 'scheduled' && form.scheduled_at ? new Date(form.scheduled_at).toISOString() : null,
+        status: finalStatus,
+        scheduled_at: finalStatus === 'scheduled' && form.scheduled_at ? new Date(form.scheduled_at).toISOString() : null,
         is_featured: form.is_featured,
         is_trending: form.is_trending,
         is_best_deal: form.is_best_deal,
@@ -253,11 +436,12 @@ export default function AdminProductsPage() {
       // Replace product_images cleanly
       await supabase.from('product_images').delete().eq('product_id', productId);
       if (images.length > 0) {
+        const hasPrimary = images.some((img) => img.is_primary);
         const imgRows = images.map((img, i) => ({
           product_id: productId,
           image_url: img.image_url,
           display_order: i,
-          is_primary: img.is_primary || i === 0,
+          is_primary: hasPrimary ? Boolean(img.is_primary) : i === 0,
         }));
         await supabase.from('product_images').insert(imgRows);
       }
@@ -519,6 +703,11 @@ export default function AdminProductsPage() {
         footer={
           <>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setModalOpen(false)}>Cancel</button>
+            {!editingId && (
+              <button type="button" className="btn btn-secondary btn-sm" disabled={saving} onClick={() => handleSave(null, 'draft')}>
+                Save as Draft
+              </button>
+            )}
             <button type="submit" form="product-form" className="btn btn-primary btn-sm" disabled={saving}>
               {saving ? 'Saving...' : editingId ? 'Save Changes' : 'Create Product'}
             </button>
@@ -526,8 +715,93 @@ export default function AdminProductsPage() {
         }
       >
         <form id="product-form" onSubmit={handleSave} className="form-grid">
+          <div className="assistant-panel">
+            <div className="assistant-header">
+              <span className="assistant-title">
+                <Sparkles size={15} /> Smart Product Assistant
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => setAssistantOpen((o) => !o)}
+              >
+                {assistantOpen ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                {assistantOpen ? 'Hide' : 'Expand'}
+              </button>
+            </div>
+            {assistantOpen && (
+              <div className="assistant-body">
+                <div className="field">
+                  <label htmlFor="ai-prompt">Product Prompt / Details (optional)</label>
+                  <textarea
+                    id="ai-prompt"
+                    className="textarea"
+                    style={{ minHeight: 70 }}
+                    placeholder="Paste product name, price, MRP, store, specs (Key: Value), or comparison store URLs..."
+                    value={assistantPrompt}
+                    onChange={(e) => setAssistantPrompt(e.target.value)}
+                  />
+                </div>
+                <div className="form-grid form-grid-2">
+                  <div className="field">
+                    <label htmlFor="ai-url">Product URL (optional)</label>
+                    <input
+                      id="ai-url"
+                      type="url"
+                      className="input"
+                      placeholder="https://www.myntra.com/..."
+                      value={assistantUrl}
+                      onChange={(e) => setAssistantUrl(e.target.value)}
+                    />
+                  </div>
+                  <div className="field" style={{ justifyContent: 'flex-end' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      <label className="btn btn-secondary btn-sm" style={{ cursor: 'pointer' }}>
+                        <Upload size={13} /> {uploading ? 'Uploading...' : 'Attach Images'}
+                        <input type="file" accept="image/jpeg,image/png,image/webp,image/avif" multiple hidden onChange={handleFileUpload} />
+                      </label>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={assistantRunning}
+                        onClick={handleGenerateFromAssistant}
+                      >
+                        <Sparkles size={13} /> {assistantRunning ? 'Extracting...' : 'Generate Product Details'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                {metaNotice && <div className="field-hint">{metaNotice}</div>}
+                {assistantReport && (
+                  <div className="assistant-status-box">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong>Field Extraction Status</strong>
+                      {assistantReport.discountPercent > 0 && (
+                        <span className="badge badge-success tabular">Auto discount: {assistantReport.discountPercent}%</span>
+                      )}
+                    </div>
+                    <div className="assistant-status-grid">
+                      {Object.entries(assistantReport.statuses).map(([key, info]) => (
+                        <span key={key} className={`assistant-chip ${info.status}`}>
+                          {info.label}: {info.status.replace('_', ' ')}
+                        </span>
+                      ))}
+                    </div>
+                    {assistantReport.suggestions.length > 0 && (
+                      <ul style={{ marginTop: 8, paddingLeft: 16, listStyle: 'disc', color: 'var(--text-secondary)' }}>
+                        {assistantReport.suggestions.slice(0, 4).map((tip, i) => (
+                          <li key={i}>{tip}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
           <div className="form-grid form-grid-2">
-            <div className="field">
+            <div className={`field ${assistantReport && !form.title.trim() ? 'field-missing' : ''}`}>
               <label>Product Title *</label>
               <input className="input" required value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value, slug: editingId ? form.slug : slugify(e.target.value) })} />
             </div>
@@ -547,10 +821,28 @@ export default function AdminProductsPage() {
             </div>
             <div className="field">
               <label>Brand</label>
-              <select className="select" value={form.brand_id} onChange={(e) => setForm({ ...form, brand_id: e.target.value })}>
+              <select
+                className="select"
+                value={form.brand_id}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setForm({ ...form, brand_id: val });
+                  if (val !== '__new__') setCustomBrandName('');
+                }}
+              >
                 <option value="">Select brand</option>
                 {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+                <option value="__new__">+ Other / Add New Brand</option>
               </select>
+              {form.brand_id === '__new__' && (
+                <input
+                  className="input"
+                  style={{ marginTop: 6 }}
+                  placeholder="Enter new brand name (e.g. HIGHLANDER)"
+                  value={customBrandName}
+                  onChange={(e) => setCustomBrandName(e.target.value)}
+                />
+              )}
             </div>
             <div className="field">
               <label>Primary Affiliate Store</label>
@@ -561,20 +853,29 @@ export default function AdminProductsPage() {
             </div>
           </div>
 
-          <div className="field">
+          <div className={`field ${assistantReport && (!isValidHttpsUrl(form.affiliate_url) || assistantReport.domainApproved === false) ? 'field-missing' : ''}`}>
             <label>Primary Affiliate URL (https://) *</label>
             <input className="input" required type="url" placeholder="https://www.amazon.in/dp/..." value={form.affiliate_url} onChange={(e) => setForm({ ...form, affiliate_url: e.target.value })} />
-            <span className="field-hint">Validated against the store's approved domains on click tracking.</span>
+            <span className="field-hint" style={assistantReport?.domainApproved === false ? { color: 'var(--danger)' } : undefined}>
+              {assistantReport?.domainApproved === false
+                ? 'Warning: URL domain is not in the selected store\'s approved domains list.'
+                : 'Validated against the store\'s approved domains on click tracking.'}
+            </span>
           </div>
 
           <div className="form-grid form-grid-3">
-            <div className="field">
+            <div className={`field ${assistantReport && form.current_price === '' ? 'field-missing' : ''}`}>
               <label>Current Price *</label>
               <input className="input" type="number" step="0.01" min="0" required value={form.current_price} onChange={(e) => setForm({ ...form, current_price: e.target.value })} />
             </div>
             <div className="field">
               <label>Original Price (MRP)</label>
               <input className="input" type="number" step="0.01" min="0" value={form.original_price} onChange={(e) => setForm({ ...form, original_price: e.target.value })} />
+              {computeDiscount(form.current_price, form.original_price) > 0 && (
+                <span className="field-hint" style={{ color: 'var(--success)' }}>
+                  Calculated discount: {computeDiscount(form.current_price, form.original_price)}%
+                </span>
+              )}
             </div>
             <div className="field">
               <label>Availability</label>
@@ -654,19 +955,32 @@ export default function AdminProductsPage() {
             {images.length > 0 && (
               <div className="image-upload-grid">
                 {images.map((img, i) => (
-                  <div key={i} className="image-preview-tile">
+                  <div
+                    key={img.image_url || i}
+                    className={`image-preview-tile ${img.is_primary ? 'is-primary' : ''}`}
+                    style={{ cursor: 'pointer' }}
+                    title={img.is_primary ? 'Primary image' : 'Click to set as primary'}
+                    onClick={() => setPrimaryImage(i)}
+                  >
                     <img src={img.image_url} alt="" />
                     <button
                       type="button"
                       className="image-preview-remove"
-                      onClick={() => setImages((prev) => prev.filter((_, idx) => idx !== i))}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeImageAt(i);
+                      }}
                       aria-label="Remove image"
                     >
                       <X size={12} />
                     </button>
-                    {img.is_primary && (
+                    {img.is_primary ? (
                       <span className="badge badge-brand" style={{ position: 'absolute', bottom: 4, left: 4, fontSize: '0.62rem' }}>
                         <Check size={10} /> Main
+                      </span>
+                    ) : (
+                      <span className="badge badge-neutral" style={{ position: 'absolute', bottom: 4, left: 4, fontSize: '0.6rem', opacity: 0.9 }}>
+                        Set Main
                       </span>
                     )}
                   </div>

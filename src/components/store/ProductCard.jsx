@@ -46,7 +46,9 @@ export default function ProductCard({ product, sourcePage = '/' }) {
         {!product.badge_text && !product.is_best_deal && product.is_trending && (
           <span className="badge badge-brand">Trending</span>
         )}
-        {discount >= 15 && <span className="badge badge-success tabular">{discount}% off</span>}
+        {discount >= 15 && !/%\s*off|\boff\b|%/i.test(product.badge_text || '') && (
+          <span className="badge badge-success tabular">{discount}% off</span>
+        )}
       </div>
 
       <button

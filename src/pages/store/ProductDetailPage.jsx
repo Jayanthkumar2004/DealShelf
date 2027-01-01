@@ -4,7 +4,6 @@ import {
   ExternalLink,
   Heart,
   Share2,
-  ShieldCheck,
   Clock,
   Star,
   Image as ImageIcon,
@@ -398,11 +397,6 @@ export default function ProductDetailPage() {
             <button type="button" className="btn btn-secondary btn-lg" onClick={handleShare} aria-label="Share product">
               <Share2 size={17} />
             </button>
-          </div>
-
-          <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 6 }}>
-            <ShieldCheck size={14} />
-            Redirects via verified affiliate tracking. We may earn a commission at no extra cost to you.
           </div>
         </div>
       </div>

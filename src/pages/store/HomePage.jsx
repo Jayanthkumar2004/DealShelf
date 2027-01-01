@@ -129,26 +129,45 @@ export default function HomePage() {
     );
   }
 
-  const pickProducts = (type, limit = 8) => {
+  const pickProducts = (type, limit = 8, shownIds = new Set()) => {
+    const available = products.filter((p) => !shownIds.has(p.id));
+    if (available.length === 0) return [];
+
+    let picked = [];
     switch (type) {
       case 'best_deals': {
-        const filtered = products.filter((p) => p.is_best_deal);
-        return (filtered.length ? filtered : [...products].sort((a, b) => Number(b.discount_percent) - Number(a.discount_percent))).slice(0, limit);
+        const flagged = available.filter((p) => p.is_best_deal);
+        picked = (flagged.length
+          ? flagged
+          : [...available].sort((a, b) => Number(b.discount_percent) - Number(a.discount_percent))
+        ).slice(0, limit);
+        break;
       }
       case 'trending': {
-        const filtered = products.filter((p) => p.is_trending);
-        return (filtered.length ? filtered : [...products].sort((a, b) => (b.click_count || 0) - (a.click_count || 0))).slice(0, limit);
+        const flagged = available.filter((p) => p.is_trending);
+        picked = (flagged.length
+          ? flagged
+          : [...available].sort((a, b) => (b.click_count || 0) - (a.click_count || 0))
+        ).slice(0, limit);
+        break;
       }
       case 'featured':
-        return products.filter((p) => p.is_featured).slice(0, limit);
+        picked = available.filter((p) => p.is_featured).slice(0, limit);
+        break;
       case 'recommended':
-        return [...products].sort((a, b) => (b.click_count || 0) - (a.click_count || 0)).slice(0, limit);
+        picked = [...available].sort((a, b) => (b.click_count || 0) - (a.click_count || 0)).slice(0, limit);
+        break;
       case 'latest':
       case 'recently_added':
       default:
-        return products.slice(0, limit);
+        picked = available.slice(0, limit);
     }
+
+    picked.forEach((p) => shownIds.add(p.id));
+    return picked;
   };
+
+  const shownProductIds = new Set();
 
   const renderSection = (sec) => {
     const limit = sec.item_limit || 8;
@@ -286,7 +305,7 @@ export default function HomePage() {
       );
     }
 
-    const list = pickProducts(sec.section_type, limit);
+    const list = pickProducts(sec.section_type, limit, shownProductIds);
     if (list.length === 0) return null;
 
     const viewAllLink =
